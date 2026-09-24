@@ -1,8 +1,8 @@
 // ==UserScript==
-// @name         HH.ru Auto-Apply (v2.4.7 PREMIUM TERMINAL)
+// @name         HH.ru Auto-Apply (v2.5.0 ANTI-CAPTCHA PULSE)
 // @namespace    http://tampermonkey.net/
-// @version      2.4.7
-// @description  Фикс "невидимой" пагинации + выделение логов
+// @version      2.5.0
+// @description  Остановка на капче, звуковой сигнал Web Audio API, мигающий терминал и рандомизация действий
 // @author       Kirill Myakotin
 // @match        https://*.hh.ru/*
 // @downloadURL  https://raw.githubusercontent.com/Kirik-hamster/hh-autocliker/main/hh-autoclik.user.js
@@ -22,9 +22,31 @@ GitHub: github.com/kirik-hamster
 С уважением,
 Кирилл Мякотин`;
 
+    // Рандомизатор задержек (человеческий фактор)
+    const randomSleep = (min, max) => new Promise(resolve => setTimeout(resolve, Math.floor(Math.random() * (max - min + 1)) + min));
     const sleep = (ms) => new Promise(resolve => setTimeout(resolve, ms));
 
-    // --- СИСТЕМА ЛОГИРОВАНИЯ (МОЖНО КОПИРОВАТЬ) ---
+    // Генерация звукового сигнала через Web Audio API (не требует внешних mp3)
+    function playAlarmSound() {
+        try {
+            const ctx = new (window.AudioContext || window.webkitAudioContext)();
+            const osc = ctx.createOscillator();
+            const gain = ctx.createGain();
+            osc.type = 'sawtooth';
+            osc.frequency.setValueAtTime(880, ctx.currentTime); // Нота Ля
+            osc.frequency.setValueAtTime(440, ctx.currentTime + 0.15);
+            gain.gain.setValueAtTime(0.3, ctx.currentTime);
+            gain.gain.exponentialRampToValueAtTime(0.01, ctx.currentTime + 0.35);
+            osc.connect(gain);
+            gain.connect(ctx.destination);
+            osc.start();
+            osc.stop(ctx.currentTime + 0.35);
+        } catch (e) {
+            console.warn("AudioContext error:", e);
+        }
+    }
+
+    // --- ЛОГИРОВАНИЕ ---
     function addLog(message, type = 'info') {
         const logContainer = document.getElementById('hh-log-window');
         const time = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
@@ -59,7 +81,7 @@ GitHub: github.com/kirik-hamster
         if (logContainer) logs.forEach(log => renderSingleLog(log, logContainer));
     }
 
-    // --- УТИЛИТЫ ---
+    // --- УТИЛИТЫ И DOM ---
     function setReactValue(element, value) {
         const setter = Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, "value").set;
         if (setter) {
@@ -83,40 +105,80 @@ GitHub: github.com/kirik-hamster
         return match ? match[1] : null;
     }
 
-    // --- ФИНАЛЬНАЯ ЛОГИКА ПАГИНАЦИИ ---
+    // --- ПАГИНАЦИЯ ---
     function findNextPageLink() {
-        // 1. Пробуем стандартную кнопку "Далее"
         const nextBtn = document.querySelector('[data-qa="pager-next"]');
         if (nextBtn && nextBtn.href) return nextBtn.href;
 
-        // 2. Если кнопки нет, ищем список цифр
         const pages = document.querySelectorAll('[data-qa="pager-page"]');
         let currentPageNum = -1;
 
-        // Находим текущую активную страницу
         pages.forEach(p => {
-            if (p.getAttribute('aria-current') === 'true' ||
-                p.matches('[class*="magritte-number-pages-action-selected___"]')
-               ) {
+            if (p.getAttribute('aria-current') === 'true' || p.matches('[class*="magritte-number-pages-action-selected___"]')) {
                 currentPageNum = parseInt(p.innerText);
             }
         });
 
-        // Ищем ссылку, где текст равен Текущая + 1
         if (currentPageNum !== -1) {
             for (let p of pages) {
-                if (parseInt(p.innerText) === currentPageNum + 1) {
-                    return p.href;
-                }
+                if (parseInt(p.innerText) === currentPageNum + 1) return p.href;
             }
         }
         return null;
     }
 
-    // --- ПРОВЕРКА ЛИМИТОВ И ТЕСТОВ (WATCHDOG) ---
+    // --- КОНТРОЛЬ СОСТОЯНИЯ КАПЧИ ---
+    let captchaInterval = null;
+
+    function isCaptchaPresent() {
+        const img = document.querySelector('img[data-qa="account-captcha-picture"]');
+        const hasText = document.body.innerText.includes('Пройдите капчу') || document.body.innerText.includes('Подтвердите, что вы не робот');
+        return Boolean(img || hasText);
+    }
+
+    function triggerCaptchaAlarm(on) {
+        const panel = document.getElementById('hh-modern-panel');
+        if (!panel) return;
+
+        if (on) {
+            panel.classList.add('hh-panel-alarm');
+            if (!captchaInterval) {
+                playAlarmSound();
+                captchaInterval = setInterval(playAlarmSound, 2500);
+            }
+        } else {
+            panel.classList.remove('hh-panel-alarm');
+            if (captchaInterval) {
+                clearInterval(captchaInterval);
+                captchaInterval = null;
+            }
+        }
+    }
+
+    async function waitCaptchaResolved() {
+        if (!isCaptchaPresent()) return;
+
+        addLog("🛑 ОБНАРУЖЕНА КАПЧА! Введите текст с картинки...", "error");
+        triggerCaptchaAlarm(true);
+
+        while (isCaptchaPresent()) {
+            await sleep(1000);
+        }
+
+        triggerCaptchaAlarm(false);
+        addLog("🟢 Капча пройдена! Возобновляю работу...", "success");
+        await randomSleep(2000, 3500);
+    }
+
+    // --- WATCHDOG ---
     function startWatchdog() {
-        setInterval(() => {
+        setInterval(async () => {
             if (localStorage.getItem('hh_auto_running') !== 'true') return;
+
+            if (isCaptchaPresent()) {
+                await waitCaptchaResolved();
+                return;
+            }
 
             const url = window.location.href;
             const bodyText = document.body.innerText.toLowerCase();
@@ -149,13 +211,9 @@ GitHub: github.com/kirik-hamster
                 window.location.href = localStorage.getItem('hh_last_search_url') || '/search/vacancy';
             }
             else if (hasTest || (!applyBtn && !modalOpened)) {
-                // Если есть инпуты ИЛИ вообще нет кнопок отклика (тупик)
                 addLog("⚠️ Обнаружен тест или тупик. Ухожу...", "error");
                 const vId = getVacancyId(url);
-                if (vId) {
-                    addToIgnore(vId);
-                    addLog(`Вакансия ${vId} добавлена в игнор`, "warning");
-                }
+                if (vId) addToIgnore(vId);
                 window.location.href = localStorage.getItem('hh_last_search_url') || '/search/vacancy';
             }
             else if (applyBtn && !modalOpened) {
@@ -165,13 +223,15 @@ GitHub: github.com/kirik-hamster
         }, 1500);
     }
 
-    // --- ИНТЕРФЕЙС 2.4.7 ---
+    // --- ИНТЕРФЕЙС ПАНЕЛИ ---
     function createControlPanel() {
         if (document.getElementById('hh-modern-panel')) { updatePanel(); return; }
 
         const style = document.head.appendChild(document.createElement('style'));
         style.innerHTML = `
             @keyframes pulse-green { 0% { box-shadow: 0 0 0 0 rgba(74, 222, 128, 0.4); } 70% { box-shadow: 0 0 0 10px rgba(74, 222, 128, 0); } 100% { box-shadow: 0 0 0 0 rgba(74, 222, 128, 0); } }
+            @keyframes alarm-flash { 0% { background: rgba(220, 38, 38, 0.95); box-shadow: 0 0 30px #ef4444; } 50% { background: rgba(23, 23, 23, 0.96); box-shadow: 0 0 10px transparent; } 100% { background: rgba(220, 38, 38, 0.95); box-shadow: 0 0 30px #ef4444; } }
+            .hh-panel-alarm { animation: alarm-flash 1s infinite !important; border: 2px solid #ef4444 !important; }
             #hh-modern-panel { font-family: 'Inter', sans-serif; user-select: none; }
             #hh-log-window { user-select: text !important; cursor: text; }
             .terminal-button { transition: 0.2s; border: none; cursor: pointer; }
@@ -194,7 +254,7 @@ GitHub: github.com/kirik-hamster
             <div style="display:flex; justify-content:space-between; align-items:center;">
                 <div style="display:flex; align-items:center; gap:8px;">
                     <div id="hh-status-indicator" style="width:10px; height:10px; border-radius:50%; background:#666;"></div>
-                    <span style="font-weight:700; font-size:14px;">HH TERMINAL <span style="color:#60a5fa">v2.4.7</span></span>
+                    <span style="font-weight:700; font-size:14px;">HH TERMINAL <span style="color:#60a5fa">v2.5.0</span></span>
                 </div>
                 <div style="font-size:11px; color:#888;">by Myakotin</div>
             </div>
@@ -262,12 +322,24 @@ GitHub: github.com/kirik-hamster
     }
 
     async function processResponseFlow() {
+        await waitCaptchaResolved();
+
         const confirmBtn = document.querySelector('[data-qa="relocation-warning-confirm"]');
-        if (confirmBtn) { confirmBtn.click(); await sleep(1200); }
+        if (confirmBtn) { confirmBtn.click(); await randomSleep(1000, 1600); }
+
         const textarea = document.querySelector('[data-qa="vacancy-response-popup-form-letter-input"]');
-        if (textarea) { setReactValue(textarea, COVER_LETTER); await sleep(800); }
+        if (textarea) {
+            setReactValue(textarea, COVER_LETTER);
+            await randomSleep(800, 1400);
+        }
+
+        await waitCaptchaResolved();
+
         const submitBtn = document.querySelector('[data-qa="vacancy-response-submit-popup"]');
-        if (submitBtn && !submitBtn.disabled) { submitBtn.click(); return true; }
+        if (submitBtn && !submitBtn.disabled) {
+            submitBtn.click();
+            return true;
+        }
         return false;
     }
 
@@ -278,26 +350,37 @@ GitHub: github.com/kirik-hamster
         let targetLimit = Math.min(parseInt(localStorage.getItem('hh_target_limit') || 100), 200);
         const ignoredIds = getIgnoredIds();
 
-        if (window.location.href.includes('/search/vacancy')) localStorage.setItem('hh_last_search_url', window.location.href);
+        if (window.location.href.includes('/search/vacancy')) {
+            localStorage.setItem('hh_last_search_url', window.location.href);
+        }
 
         addLog("Сканирование вакансий...", "process");
         let cards = document.querySelectorAll('[data-qa="vacancy-serp__vacancy"]');
 
         for (let card of cards) {
             if (localStorage.getItem('hh_auto_running') !== 'true' || currentTotal >= targetLimit) break;
+
+            await waitCaptchaResolved();
+
             const button = card.querySelector('[data-qa="vacancy-serp__vacancy_response"]');
             const title = card.querySelector('[data-qa="serp-item__title"]')?.innerText || "Вакансия";
             if (!button || button.innerText.includes('Откликнулся')) continue;
+
             const vId = getVacancyId(button.getAttribute('href') || '');
             if (vId && ignoredIds.includes(vId)) continue;
+
+            // Человекоподобный скролл до карточки перед кликом
+            card.scrollIntoView({ behavior: 'smooth', block: 'center' });
+            await randomSleep(800, 1600);
 
             addLog(`Откликаюсь: ${title.substring(0, 30)}...`, "process");
             button.click();
 
             let modalWait = 0;
             let success = false;
-            while (modalWait < 4500) {
-                // Если после клика URL изменился (редирект), прерываем этот цикл. Дальше разберется Watchdog
+            while (modalWait < 5000) {
+                await waitCaptchaResolved();
+
                 if (!window.location.href.includes('/search/vacancy')) {
                     addLog("↪️ Замечен редирект, ожидаю...", "warning");
                     return;
@@ -309,7 +392,8 @@ GitHub: github.com/kirik-hamster
                     localStorage.setItem('hh_counter', currentTotal);
                     updatePanel();
                     addLog("Успех!", "success");
-                    await sleep(2000);
+                    // Человеческая пауза между успешными откликами (3–6 сек)
+                    await randomSleep(3000, 6000);
                     break;
                 }
 
@@ -318,15 +402,14 @@ GitHub: github.com/kirik-hamster
             }
         }
 
-        // --- УЛУЧШЕННЫЙ ПОИСК СЛЕДУЮЩЕЙ СТРАНИЦЫ ---
-        if (localStorage.getItem('hh_auto_running') !== 'true') {
-            return;
-        }
+        // Переход на следующую страницу
+        if (localStorage.getItem('hh_auto_running') !== 'true') return;
+
         if (currentTotal < targetLimit) {
             const nextUrl = findNextPageLink();
             if (nextUrl) {
                 addLog("Перехожу на следующую страницу...", "success");
-                await sleep(1500);
+                await randomSleep(2000, 4000);
                 window.location.href = nextUrl;
             } else {
                 addLog("❌ Кнопки 'Далее' и цифр не найдено. Стоп.", "error");
@@ -343,6 +426,6 @@ GitHub: github.com/kirik-hamster
     createControlPanel();
     startWatchdog();
     if (window.location.href.includes('/search/vacancy') && localStorage.getItem('hh_auto_running') === 'true') {
-        setTimeout(startLogic, 2000);
+        setTimeout(startLogic, 2500);
     }
 })();
